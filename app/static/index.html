@@ -1,0 +1,106 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Comic Archive Tools</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header class="topbar">
+  <h1>Comic Archive Tools</h1>
+  <div id="current-file" class="current-file">No comic selected</div>
+</header>
+
+<div class="layout">
+  <!-- File browser -->
+  <aside class="sidebar" aria-label="File browser">
+    <nav id="breadcrumbs" class="breadcrumbs"></nav>
+    <input id="filter" type="search" placeholder="Filter this folder…" autocomplete="off">
+    <ul id="listing" class="listing"></ul>
+  </aside>
+
+  <!-- Page grid -->
+  <main class="main">
+    <div class="toolbar" id="toolbar" hidden>
+      <div class="group">
+        <button type="button" data-action="none">Keep all</button>
+        <button type="button" data-action="all">Remove all</button>
+        <button type="button" data-action="invert">Invert</button>
+      </div>
+      <div class="group summary" id="summary"></div>
+      <label class="group size-ctl">Size
+        <input id="thumb-size" type="range" min="0" max="3" step="1" value="1">
+      </label>
+    </div>
+    <p class="hint" id="hint">Pick a comic from the list on the left. Click thumbnails to mark pages for removal
+      (shift-click selects a range, double-click or 🔍 opens a page).</p>
+    <div id="grid" class="grid"></div>
+    <div id="loading" class="loading" hidden><div class="spinner"></div><span>Opening archive…</span></div>
+  </main>
+
+  <!-- Options -->
+  <aside class="panel" id="panel" aria-label="Save options">
+    <section>
+      <h2>Convert images</h2>
+      <label>Format
+        <select id="format">
+          <option value="keep">Keep original</option>
+        </select>
+      </label>
+      <label id="quality-row">Quality <output id="quality-out">85</output>
+        <input id="quality" type="range" min="10" max="100" value="85">
+      </label>
+      <label>Scale
+        <select id="resize">
+          <option value="none">Don't resize</option>
+          <option value="percent">By percent</option>
+          <option value="width">To width</option>
+          <option value="height">To height</option>
+          <option value="fit">Fit inside box</option>
+        </select>
+      </label>
+      <div class="row" id="percent-row" hidden>
+        <label>Percent <input id="percent" type="number" min="1" max="400" value="50"></label>
+      </div>
+      <div class="row" id="dims-row" hidden>
+        <label id="width-lbl">Width px <input id="width" type="number" min="1" value="1600"></label>
+        <label id="height-lbl">Height px <input id="height" type="number" min="1" value="2400"></label>
+      </div>
+      <label class="check" id="upscale-row" hidden><input id="upscale" type="checkbox"> Allow enlarging smaller pages</label>
+      <label class="check"><input id="grayscale" type="checkbox"> Convert to grayscale</label>
+      <button type="button" id="preview-btn" disabled>Preview on a page</button>
+      <div id="preview-info" class="muted small"></div>
+    </section>
+
+    <section>
+      <h2>Save as CBZ</h2>
+      <label class="check"><input id="rename" type="checkbox"> Rename pages sequentially (001, 002…)</label>
+      <fieldset>
+        <label class="check"><input type="radio" name="mode" value="copy" checked> Save as a new copy</label>
+        <label class="check"><input type="radio" name="mode" value="replace"> Replace the original</label>
+        <p class="muted small" id="replace-note" hidden>A .cbr/.cb7/.cbt original is deleted after the new .cbz is written.</p>
+      </fieldset>
+      <button type="button" id="save-btn" class="primary" disabled>Save</button>
+      <progress id="progress" max="1" value="0" hidden></progress>
+      <div id="save-msg" class="msg"></div>
+    </section>
+  </aside>
+</div>
+
+<!-- Page viewer -->
+<div id="viewer" class="viewer" hidden>
+  <div class="viewer-bar">
+    <span id="viewer-title"></span>
+    <span class="spacer"></span>
+    <button type="button" id="viewer-toggle"></button>
+    <button type="button" id="viewer-prev" title="Previous (←)">◀</button>
+    <button type="button" id="viewer-next" title="Next (→)">▶</button>
+    <button type="button" id="viewer-close" title="Close (Esc)">✕</button>
+  </div>
+  <div class="viewer-body"><img id="viewer-img" alt=""></div>
+</div>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

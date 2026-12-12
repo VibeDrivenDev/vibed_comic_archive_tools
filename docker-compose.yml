@@ -1,0 +1,18 @@
+services:
+  comic-tools:
+    build: .
+    image: comic-archive-tools
+    container_name: comic-archive-tools
+    ports:
+      - "8080:8080"
+    # Run as the owner of your comic files so new .cbz files get the right owner.
+    user: "1000:1000"
+    volumes:
+      - /path/to/your/comics:/comics      # read-write
+      - comic-cache:/cache                # extracted pages + thumbnails
+    environment:
+      - CACHE_MAX_ENTRIES=20
+    restart: unless-stopped
+
+volumes:
+  comic-cache:

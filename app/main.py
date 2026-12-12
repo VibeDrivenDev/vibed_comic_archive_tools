@@ -1,0 +1,311 @@
+"""Flask web app: browse a comics folder, view pages as thumbnails, remove
+pages, convert images and re-save as cbz."""
+
+from __future__ import annotations
+
+import io
+import logging
+import os
+import threading
+import time
+import uuid
+from pathlib import Path
+
+from natsort import natsort_keygen
+from flask import Flask, abort, jsonify, request, send_file, send_from_directory
+from PIL import Image
+from werkzeug.exceptions import HTTPException
+
+from . import imaging
+from .archive import COMIC_EXTENSIONS, ArchiveError, ComicCache, write_cbz
+
+log = logging.getLogger("comic-tools")
+
+COMICS_DIR = Path(os.environ.get("COMICS_DIR", "/comics")).resolve()
+CACHE_DIR = Path(os.environ.get("CACHE_DIR", "/cache"))
+CACHE_MAX_ENTRIES = int(os.environ.get("CACHE_MAX_ENTRIES", "20"))
+THUMB_SIZES = (160, 240, 320, 480)
+
+app = Flask(__name__, static_folder=None)
+cache = ComicCache(CACHE_DIR, CACHE_MAX_ENTRIES)
+
+_jobs: dict[str, dict] = {}
+_jobs_lock = threading.Lock()
+# One save per file at a time.
+_file_locks: dict[Path, threading.Lock] = {}
+_file_locks_guard = threading.Lock()
+
+
+def _file_lock(path: Path) -> threading.Lock:
+    with _file_locks_guard:
+        return _file_locks.setdefault(path, threading.Lock())
+
+
+# --------------------------------------------------------------------------
+# Helpers
+# --------------------------------------------------------------------------
+
+def resolve(rel: str | None, must_exist: bool = True) -> Path:
+    """Map a path relative to COMICS_DIR to an absolute path, refusing
+    anything that escapes the root (.., absolute paths, symlinks out)."""
+    rel = (rel or "").strip().lstrip("/")
+    path = (COMICS_DIR / rel).resolve()
+    if not path.is_relative_to(COMICS_DIR):
+        abort(403, "Path is outside the comics folder")
+    if must_exist and not path.exists():
+        abort(404, "Not found")
+    return path
+
+
+def relpath(path: Path) -> str:
+    return path.relative_to(COMICS_DIR).as_posix() if path != COMICS_DIR else ""
+
+
+def comic_file(rel: str | None) -> Path:
+    path = resolve(rel)
+    if not path.is_file() or path.suffix.lower() not in COMIC_EXTENSIONS:
+        abort(400, "Not a comic archive")
+    return path
+
+
+def int_arg(name: str, default: int | None = None) -> int:
+    value = request.args.get(name, default)
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        abort(400, f"Invalid {name}")
+
+
+@app.errorhandler(HTTPException)
+def http_error(exc: HTTPException):
+    return jsonify(error=exc.description), exc.code
+
+
+@app.errorhandler(ArchiveError)
+def archive_error(exc: ArchiveError):
+    return jsonify(error=str(exc)), 422
+
+
+@app.errorhandler(ValueError)
+def value_error(exc: ValueError):
+    return jsonify(error=str(exc)), 400
+
+
+# --------------------------------------------------------------------------
+# Routes
+# --------------------------------------------------------------------------
+
+STATIC_DIR = Path(__file__).parent / "static"
+
+
+@app.get("/")
+def index():
+    return send_from_directory(STATIC_DIR, "index.html")
+
+
+@app.get("/static/<path:name>")
+def static_files(name):
+    return send_from_directory(STATIC_DIR, name)
+
+
+@app.get("/api/config")
+def config():
+    return jsonify(
+        formats=list(imaging.FORMATS),
+        thumb_sizes=THUMB_SIZES,
+        extensions=sorted(COMIC_EXTENSIONS),
+    )
+
+
+@app.get("/api/browse")
+def browse():
+    path = resolve(request.args.get("path"))
+    if not path.is_dir():
+        abort(400, "Not a directory")
+    dirs, files = [], []
+    try:
+        children = list(path.iterdir())
+    except PermissionError:
+        abort(403, "Permission denied")
+    for child in children:
+        if child.name.startswith("."):
+            continue
+        try:
+            if child.is_dir():
+                dirs.append({"name": child.name, "path": relpath(child.resolve())
+                             if child.resolve().is_relative_to(COMICS_DIR) else None})
+            elif child.suffix.lower() in COMIC_EXTENSIONS and child.is_file():
+                st = child.stat()
+                files.append({"name": child.name, "path": relpath(child),
+                              "size": st.st_size, "mtime": st.st_mtime})
+        except OSError:
+            continue
+    key = natsort_keygen(key=lambda d: d["name"].lower())
+    dirs = sorted((d for d in dirs if d["path"] is not None), key=key)
+    files.sort(key=key)
+    return jsonify(
+        path=relpath(path),
+        parent=None if path == COMICS_DIR else relpath(path.parent),
+        dirs=dirs,
+        files=files,
+    )
+
+
+@app.get("/api/comic")
+def comic():
+    path = comic_file(request.args.get("file"))
+    contents = cache.open(path)
+    st = path.stat()
+    return jsonify(
+        file=relpath(path),
+        name=path.name,
+        size=st.st_size,
+        kind=contents.kind,
+        pages=[
+            {"index": i, "name": p.name, "size": p.size,
+             "width": p.width, "height": p.height}
+            for i, p in enumerate(contents.pages)
+        ],
+        extras=contents.extras,
+    )
+
+
+@app.get("/api/thumb")
+def thumb():
+    path = comic_file(request.args.get("file"))
+    index = int_arg("page")
+    size = int_arg("size", 240)
+    size = min(THUMB_SIZES, key=lambda s: abs(s - size))
+    contents = cache.open(path)
+    thumb_path = cache.thumbnail(contents, index, size)
+    resp = send_file(thumb_path, mimetype="image/jpeg")
+    resp.headers["Cache-Control"] = "private, max-age=86400"
+    return resp
+
+
+@app.get("/api/page")
+def page():
+    path = comic_file(request.args.get("file"))
+    contents = cache.open(path)
+    src = contents.page_path(int_arg("page"))
+    data, mime = imaging.browser_image(src)
+    if data is None:
+        resp = send_file(src, mimetype=mime)
+    else:
+        resp = send_file(io.BytesIO(data), mimetype=mime)
+    resp.headers["Cache-Control"] = "private, max-age=3600"
+    return resp
+
+
+@app.post("/api/preview")
+def preview():
+    """Convert a single page with the given options; used to judge
+    quality/size before saving."""
+    body = request.get_json(silent=True) or {}
+    path = comic_file(body.get("file"))
+    options = imaging.ConvertOptions.from_dict(body.get("convert"))
+    contents = cache.open(path)
+    try:
+        index = int(body.get("page", 0))
+    except (TypeError, ValueError):
+        abort(400, "Invalid page")
+    src = contents.page_path(index)
+    data, ext = imaging.convert(src, options)
+    with Image.open(io.BytesIO(data)) as im:
+        w, h = im.size
+        fmt = im.format
+    shown, mime = data, Image.MIME.get(fmt, "image/png")
+    if fmt not in imaging.BROWSER_FORMATS:
+        tmp = io.BytesIO()
+        with Image.open(io.BytesIO(data)) as im:
+            im.convert("RGB").save(tmp, "PNG")
+        shown, mime = tmp.getvalue(), "image/png"
+    resp = send_file(io.BytesIO(shown), mimetype=mime)
+    resp.headers["X-Original-Size"] = str(src.stat().st_size)
+    resp.headers["X-Output-Size"] = str(len(data))
+    resp.headers["X-Output-Dimensions"] = f"{w}x{h}"
+    resp.headers["X-Output-Format"] = ext.lstrip(".")
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@app.post("/api/save")
+def save():
+    body = request.get_json(silent=True) or {}
+    path = comic_file(body.get("file"))
+    options = imaging.ConvertOptions.from_dict(body.get("convert"))
+    mode = body.get("mode", "copy")
+    if mode not in ("copy", "replace"):
+        abort(400, "mode must be 'copy' or 'replace'")
+    rename = bool(body.get("rename", False))
+    try:
+        remove = {int(i) for i in body.get("remove", [])}
+    except (TypeError, ValueError):
+        abort(400, "remove must be a list of page indices")
+
+    contents = cache.open(path)
+    if any(i < 0 or i >= len(contents.pages) for i in remove):
+        abort(400, "Page index out of range")
+    if len(remove) >= len(contents.pages):
+        abort(400, "Cannot remove every page")
+    if (not remove and options.is_noop() and not rename
+            and mode == "replace" and path.suffix.lower() == ".cbz"):
+        abort(400, "Nothing to do: no pages removed and no conversion selected")
+
+    job_id = uuid.uuid4().hex
+    job = {"id": job_id, "state": "running", "done": 0,
+           "total": len(contents.pages) - len(remove), "file": relpath(path),
+           "result": None, "error": None, "started": time.time()}
+    with _jobs_lock:
+        # forget finished jobs older than an hour
+        for jid in [j for j, v in _jobs.items()
+                    if v["state"] != "running" and time.time() - v["started"] > 3600]:
+            del _jobs[jid]
+        _jobs[job_id] = job
+
+    def progress(done, total):
+        job["done"], job["total"] = done, total
+
+    def run():
+        lock = _file_lock(path)
+        if not lock.acquire(blocking=False):
+            job.update(state="error", error="This file is already being saved")
+            return
+        try:
+            result = write_cbz(contents, path, remove, options, rename, mode, progress)
+            if result.output == path or result.removed_original:
+                cache.forget(contents.key)
+            job["result"] = {
+                "output": relpath(result.output),
+                "pages_before": result.pages_before,
+                "pages_after": result.pages_after,
+                "bytes_before": result.bytes_before,
+                "bytes_after": result.bytes_after,
+                "removed_original": result.removed_original,
+            }
+            job["state"] = "done"
+            log.info("Saved %s -> %s", path, result.output)
+        except ArchiveError as exc:
+            job.update(state="error", error=str(exc))
+        except Exception as exc:  # pragma: no cover - surfaced to the UI
+            log.exception("Save failed for %s", path)
+            job.update(state="error", error=f"Save failed: {exc}")
+        finally:
+            lock.release()
+
+    threading.Thread(target=run, daemon=True).start()
+    return jsonify(job), 202
+
+
+@app.get("/api/jobs/<job_id>")
+def job_status(job_id):
+    job = _jobs.get(job_id)
+    if not job:
+        abort(404, "Unknown job")
+    return jsonify(job)
+
+
+@app.get("/healthz")
+def healthz():
+    return {"ok": True, "comics_dir": str(COMICS_DIR),
+            "writable": os.access(COMICS_DIR, os.W_OK)}
