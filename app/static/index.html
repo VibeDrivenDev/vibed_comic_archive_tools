@@ -28,11 +28,16 @@
         <button type="button" data-action="all">Remove all</button>
         <button type="button" data-action="invert">Invert</button>
       </div>
+      <div class="group">
+        <button type="button" id="ads-select" title="Select pages that look like pages you removed from several other comics">Auto select ads</button>
+        <button type="button" id="ads-manage" title="See and edit what the app has learned">Ad memory…</button>
+      </div>
       <div class="group summary" id="summary"></div>
       <label class="group size-ctl">Size
         <input id="thumb-size" type="range" min="0" max="3" step="1" value="1">
       </label>
     </div>
+    <p class="msg" id="ads-msg" hidden></p>
     <p class="hint" id="hint">Pick a comic from the list on the left. Click thumbnails to mark pages for removal
       (shift-click selects a range, double-click or 🔍 opens a page).</p>
     <div id="grid" class="grid"></div>
@@ -43,6 +48,9 @@
   <aside class="panel" id="panel" aria-label="Save options">
     <section>
       <h2>Convert images</h2>
+      <label class="check"><input id="convert-enabled" type="checkbox"> Convert images when saving</label>
+      <p class="muted small" id="convert-off-note">Off: the images are copied unchanged.</p>
+      <div id="convert-options" hidden>
       <label>Format
         <select id="format">
           <option value="keep">Keep original</option>
@@ -71,6 +79,14 @@
       <label class="check"><input id="grayscale" type="checkbox"> Convert to grayscale</label>
       <button type="button" id="preview-btn" disabled>Preview on a page</button>
       <div id="preview-info" class="muted small"></div>
+      </div>
+    </section>
+
+    <section>
+      <h2>Comic info</h2>
+      <p class="muted small" id="info-status">Open a comic to edit its ComicInfo.xml.</p>
+      <button type="button" id="info-btn" disabled>Edit comic info…</button>
+      <button type="button" id="info-discard" hidden>Discard comic info edits</button>
     </section>
 
     <section>
@@ -87,6 +103,51 @@
     </section>
   </aside>
 </div>
+
+<!-- Comic info editor -->
+<dialog id="info-dialog" class="info-dialog">
+  <form method="dialog" id="info-form" autocomplete="off">
+    <h2 id="info-title">Comic info</h2>
+    <p class="muted small" id="info-problem" hidden></p>
+
+    <fieldset class="lookup">
+      <legend>Fill from the web</legend>
+      <label>Comic page URL (use ; between several URLs)
+        <input id="src-url" type="text" spellcheck="false"
+          placeholder="https://www.dc.com/comics/batman-2025/batman-2025-15; https://dc.fandom.com/wiki/Batman_Vol_4_15"></label>
+      <p class="muted small">Supported: dc.com issue pages, DC Universe Infinite book pages and
+        dc.fandom.com wiki pages. The layout is detected from each address. Only empty fields are filled;
+        a value that is already in the form is never replaced. With several URLs, the first URL wins
+        and the next ones fill the gaps. Publisher is always set to DC Comics. Review the result before you save.</p>
+      <div class="row">
+        <button type="button" id="info-fetch">Fetch</button>
+        <span id="fetch-msg" class="msg"></span>
+      </div>
+      <ul id="fetch-notes" class="muted small"></ul>
+    </fieldset>
+
+    <div id="info-fields" class="info-fields"></div>
+    <p class="muted small">PageCount is set automatically from the pages that remain when you save.</p>
+
+    <div class="dialog-buttons">
+      <button type="button" id="info-clear">Clear all fields</button>
+      <span class="spacer"></span>
+      <button type="button" id="info-cancel">Cancel</button>
+      <button type="button" id="info-apply" class="primary">Use these values</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- Ad memory -->
+<dialog id="ads-dialog" class="info-dialog">
+  <h2>Ad memory</h2>
+  <p class="muted small" id="ads-intro"></p>
+  <div id="ads-list" class="ads-list"></div>
+  <div class="dialog-buttons">
+    <span class="spacer"></span>
+    <button type="button" id="ads-close">Close</button>
+  </div>
+</dialog>
 
 <!-- Page viewer -->
 <div id="viewer" class="viewer" hidden>

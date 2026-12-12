@@ -178,6 +178,101 @@ def convert(src: Path, o: ConvertOptions) -> tuple[bytes, str]:
     return buf.getvalue(), ext
 
 
+_SIGNATURE_MODES = {"1", "L", "LA", "P", "PA", "RGB", "RGBA", "CMYK"}
+# Mean difference (0-255) of the 16x16 grey signatures above which a converted
+# page is judged to be a different picture. Heavy compression stays far below.
+SIGNATURE_TOLERANCE = 40
+
+
+def _signature(im: Image.Image) -> list[int] | None:
+    """Tiny grey picture of an image, to compare two versions of a page."""
+    if im.mode not in _SIGNATURE_MODES:
+        return None
+    im = _flatten(im) if _has_alpha(im) else im
+    return list(im.convert("L").resize((16, 16), Image.Resampling.BOX).tobytes())
+
+
+def check_converted(src: Path, data: bytes, o: ConvertOptions) -> str | None:
+    """Compare the converted page `data` with its source file.
+
+    Checks that it decodes, that the format and the size are what the options
+    ask for, and that it still looks like the same picture. Returns a short
+    description of the first problem, or None if the page is good."""
+    try:
+        with Image.open(src) as im:
+            src_format = im.format or "PNG"
+            im.seek(0)
+            original = ImageOps.exif_transpose(im)
+            original.load()
+    except Exception as exc:
+        return f"the source image cannot be read ({exc})"
+    try:
+        with Image.open(io.BytesIO(data)) as out:
+            out_format = out.format
+            out.load()
+    except Exception as exc:
+        return f"the converted image cannot be decoded ({exc})"
+
+    if o.format == "keep":
+        want = src_format if src_format in _KEEP_EXT else "PNG"
+    else:
+        want = FORMATS[o.format][0]
+    if out_format != want:
+        return f"format is {out_format}, expected {want}"
+    expected = target_size(original.width, original.height, o)
+    if out.size != expected:
+        return f"size is {out.size[0]}x{out.size[1]}, expected {expected[0]}x{expected[1]}"
+    a, b = _signature(original), _signature(out)
+    if a is not None and b is not None:
+        diff = sum(abs(x - y) for x, y in zip(a, b)) / len(a)
+        if diff > SIGNATURE_TOLERANCE:
+            return f"the picture differs from the source (difference {diff:.0f} of 255)"
+    return None
+
+
+# --------------------------------------------------------------------------
+# Page fingerprints: a rough, resize-proof summary of how a page looks
+# --------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Fingerprint:
+    dhash: int       # 256-bit difference hash: which neighbour pixel is brighter
+    gray: bytes      # 8x8 grey picture: the overall light and dark areas
+    aspect: float    # width / height
+
+    def to_json(self) -> list:
+        return [f"{self.dhash:064x}", self.gray.hex(), round(self.aspect, 4)]
+
+    @classmethod
+    def from_json(cls, data) -> "Fingerprint":
+        return cls(int(data[0], 16), bytes.fromhex(data[1]), float(data[2]))
+
+
+def fingerprint(path: Path) -> Fingerprint | None:
+    """Fingerprint of an image file, or None if it cannot be read."""
+    try:
+        with Image.open(path) as im:
+            im.draft("L", (512, 512))  # fast JPEG downscale on decode
+            im.seek(0)
+            im = ImageOps.exif_transpose(im)
+            im.load()
+            if im.mode in ("I;16", "I", "F") or im.width < 1 or im.height < 1:
+                return None
+            if _has_alpha(im):
+                im = _flatten(im)
+            grey = im.convert("L")
+    except Exception:
+        return None
+    aspect = grey.width / grey.height
+    px = grey.resize((17, 16), Image.Resampling.LANCZOS).tobytes()
+    bits = 0
+    for y in range(16):
+        for x in range(16):
+            bits = (bits << 1) | (px[y * 17 + x] > px[y * 17 + x + 1])
+    small = grey.resize((8, 8), Image.Resampling.BOX).tobytes()
+    return Fingerprint(bits, small, aspect)
+
+
 def make_thumbnail(src: Path, size: int) -> bytes:
     """JPEG thumbnail whose longest side is `size` px."""
     try:

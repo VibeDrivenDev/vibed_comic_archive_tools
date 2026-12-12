@@ -1,6 +1,9 @@
 services:
   comic-tools:
-    build: .
+    build:
+      context: .
+      platforms:
+        - linux/amd64
     image: comic-archive-tools
     container_name: comic-archive-tools
     ports:
@@ -10,9 +13,11 @@ services:
     volumes:
       - /path/to/your/comics:/comics      # read-write
       - comic-cache:/cache                # extracted pages + thumbnails
+      - comic-data:/data                  # what the app learned about removed pages (keep this)
     environment:
       - CACHE_MAX_ENTRIES=20
     restart: unless-stopped
 
 volumes:
   comic-cache:
+  comic-data:

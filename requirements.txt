@@ -4,3 +4,5 @@ Pillow==13.0.0
 rarfile==4.5
 py7zr==1.1.4
 natsort==8.4.0
+requests==2.32.5
+beautifulsoup4==4.14.3

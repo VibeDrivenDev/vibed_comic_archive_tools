@@ -12,8 +12,8 @@ import tarfile
 import threading
 import time
 import uuid
-import xml.etree.ElementTree as ET
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
@@ -21,7 +21,7 @@ import py7zr
 import rarfile
 from natsort import natsort_keygen
 
-from . import imaging
+from . import comicinfo, imaging
 
 COMIC_EXTENSIONS = {".cbz", ".cbr", ".cb7", ".cbt"}
 IMAGE_EXTENSIONS = {
@@ -33,6 +33,12 @@ JUNK_NAMES = {"thumbs.db", ".ds_store", "desktop.ini"}
 JUNK_DIRS = {"__macosx"}
 
 _natural_key = natsort_keygen(key=lambda s: s.lower())
+
+# Limits for unpacking one archive into the cache (zip bomb protection).
+MAX_EXTRACT_BYTES = int(os.environ.get("MAX_EXTRACT_MB", "4096")) * 1024 * 1024
+MAX_EXTRACT_FILES = int(os.environ.get("MAX_EXTRACT_FILES", "10000"))
+# Free space that must stay on the cache disk after unpacking.
+DISK_RESERVE_BYTES = 256 * 1024 * 1024
 
 
 class ArchiveError(Exception):
@@ -112,18 +118,57 @@ def detect_kind(path: Path) -> str:
     raise ArchiveError("Unrecognised or unsupported archive format")
 
 
-def _write_member(dest_root: Path, rel: str, src) -> None:
+class ExtractBudget:
+    """Limits the size and the file count of one extraction.
+
+    The sizes that an archive declares can be false, so `declare` only lets us
+    refuse early. `write` counts the bytes that are really written."""
+
+    def __init__(self, max_bytes: int, max_files: int, disk_limited: bool = False):
+        self.max_bytes = max_bytes
+        self.max_files = max_files
+        self.disk_limited = disk_limited
+        self.files = 0
+        self.declared = 0
+        self.written = 0
+
+    def _too_big(self) -> ArchiveError:
+        if self.disk_limited:
+            return ArchiveError("Not enough free disk space in the cache folder to open this archive")
+        return ArchiveError(
+            f"Archive is too large to open safely: it unpacks to more than "
+            f"{self.max_bytes // (1024 * 1024)} MB (limit MAX_EXTRACT_MB)")
+
+    def declare(self, size: int | None) -> None:
+        """Call for each member before it is extracted."""
+        self.files += 1
+        if self.files > self.max_files:
+            raise ArchiveError(
+                f"Archive has more than {self.max_files} files (limit MAX_EXTRACT_FILES)")
+        self.declared += max(size or 0, 0)
+        if self.declared > self.max_bytes:
+            raise self._too_big()
+
+    def write(self, n: int) -> None:
+        self.written += n
+        if self.written > self.max_bytes:
+            raise self._too_big()
+
+
+def _write_member(dest_root: Path, rel: str, src, budget: ExtractBudget) -> None:
     target = dest_root / rel
     target.parent.mkdir(parents=True, exist_ok=True)
     with open(target, "wb") as out:
-        shutil.copyfileobj(src, out, 1024 * 1024)
+        while chunk := src.read(1024 * 1024):
+            budget.write(len(chunk))
+            out.write(chunk)
 
 
 # --------------------------------------------------------------------------
 # Extraction
 # --------------------------------------------------------------------------
 
-def _extract_zip(path: Path, dest: Path) -> None:
+def _extract_zip(path: Path, dest: Path, budget: ExtractBudget) -> None:
     with zipfile.ZipFile(path) as zf:
         for info in zf.infolist():
             if info.is_dir():
@@ -131,11 +176,12 @@ def _extract_zip(path: Path, dest: Path) -> None:
             rel = sanitize_member_name(info.filename)
             if not rel:
                 continue
+            budget.declare(info.file_size)
             with zf.open(info) as src:
-                _write_member(dest, rel, src)
+                _write_member(dest, rel, src, budget)
 
 
-def _extract_rar(path: Path, dest: Path) -> None:
+def _extract_rar(path: Path, dest: Path, budget: ExtractBudget) -> None:
     try:
         with rarfile.RarFile(path) as rf:
             if rf.needs_password():
@@ -146,21 +192,27 @@ def _extract_rar(path: Path, dest: Path) -> None:
                 rel = sanitize_member_name(info.filename)
                 if not rel:
                     continue
+                budget.declare(info.file_size)
                 with rf.open(info) as src:
-                    _write_member(dest, rel, src)
+                    _write_member(dest, rel, src, budget)
     except rarfile.RarCannotExec as exc:
         raise ArchiveError("No RAR extraction tool available (install unar or unrar)") from exc
     except rarfile.Error as exc:
         raise ArchiveError(f"Could not read RAR archive: {exc}") from exc
 
 
-def _extract_7z(path: Path, dest: Path) -> None:
+def _extract_7z(path: Path, dest: Path, budget: ExtractBudget) -> None:
     staging = dest.parent / (dest.name + ".7z-staging")
     staging.mkdir()
     try:
-        with py7zr.SevenZipFile(path, mode="r") as zf:
+        # max_extract_size makes py7zr stop when the real unpacked size passes
+        # the limit; the declared sizes let us refuse before any writing.
+        with py7zr.SevenZipFile(path, mode="r", max_extract_size=budget.max_bytes) as zf:
             if zf.needs_password():
                 raise ArchiveError("Password protected archives are not supported")
+            for member in zf.list():
+                if not member.is_directory:
+                    budget.declare(member.uncompressed)
             zf.extractall(path=staging)
         base = staging.resolve()
         for file in staging.rglob("*"):
@@ -174,13 +226,15 @@ def _extract_7z(path: Path, dest: Path) -> None:
                 target = dest / rel
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.move(str(file), target)
+    except py7zr.exceptions.DecompressionBombError as exc:
+        raise budget._too_big() from exc
     except py7zr.exceptions.ArchiveError as exc:
         raise ArchiveError(f"Could not read 7z archive: {exc}") from exc
     finally:
         shutil.rmtree(staging, ignore_errors=True)
 
 
-def _extract_tar(path: Path, dest: Path) -> None:
+def _extract_tar(path: Path, dest: Path, budget: ExtractBudget) -> None:
     with tarfile.open(path) as tf:
         for member in tf:
             if not member.isfile():
@@ -188,11 +242,12 @@ def _extract_tar(path: Path, dest: Path) -> None:
             rel = sanitize_member_name(member.name)
             if not rel:
                 continue
+            budget.declare(member.size)
             src = tf.extractfile(member)
             if src is None:
                 continue
             with src:
-                _write_member(dest, rel, src)
+                _write_member(dest, rel, src, budget)
 
 
 EXTRACTORS = {
@@ -252,7 +307,10 @@ class ComicCache:
         files = tmp / "files"
         files.mkdir(parents=True)
         try:
-            EXTRACTORS[kind](path, files)
+            free = shutil.disk_usage(self.cache_dir).free - DISK_RESERVE_BYTES
+            budget = ExtractBudget(min(MAX_EXTRACT_BYTES, max(free, 0)), MAX_EXTRACT_FILES,
+                                   disk_limited=free < MAX_EXTRACT_BYTES)
+            EXTRACTORS[kind](path, files, budget)
             pages: list[Page] = []
             extras: list[str] = []
             for file in files.rglob("*"):
@@ -297,6 +355,30 @@ class ComicCache:
             os.replace(tmp, thumb)
         return thumb
 
+    def fingerprints(self, contents: ComicContents) -> list[imaging.Fingerprint | None]:
+        """Fingerprint of every page (None for a page that cannot be read).
+        Kept in the cache entry, so each page is only analysed once."""
+        entry = self.cache_dir / contents.key
+        cache_file = entry / "fingerprints.json"
+        with self._lock_for(contents.key):
+            try:
+                stored = json.loads(cache_file.read_text())
+            except (OSError, ValueError):
+                stored = {}
+            todo = [p.name for p in contents.pages if p.name not in stored]
+            if todo:
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    results = list(pool.map(
+                        lambda n: imaging.fingerprint(contents.root / n), todo))
+                for name, fp in zip(todo, results):
+                    stored[name] = fp.to_json() if fp else None
+                if entry.is_dir():
+                    tmp = cache_file.with_suffix(f".{uuid.uuid4().hex}.tmp")
+                    tmp.write_text(json.dumps(stored))
+                    os.replace(tmp, cache_file)
+        return [imaging.Fingerprint.from_json(stored[p.name]) if stored.get(p.name) else None
+                for p in contents.pages]
+
     def prune(self, keep: str | None = None) -> None:
         entries = []
         for child in self.cache_dir.iterdir():
@@ -323,21 +405,11 @@ class ComicCache:
 # Writing
 # --------------------------------------------------------------------------
 
-def _update_comicinfo(data: bytes, page_count: int) -> bytes:
-    """Fix PageCount and drop the per-page <Pages> list (its indices would no
-    longer match after removals). Returns the original bytes on any error."""
-    try:
-        root = ET.fromstring(data)
-    except ET.ParseError:
-        return data
-    for pages_el in root.findall("Pages"):
-        root.remove(pages_el)
-    pc = root.find("PageCount")
-    if pc is None:
-        pc = ET.SubElement(root, "PageCount")
-    pc.text = str(page_count)
-    ET.indent(root)
-    return b'<?xml version="1.0" encoding="utf-8"?>\n' + ET.tostring(root, encoding="utf-8")
+def comicinfo_member(contents: ComicContents) -> str | None:
+    """The ComicInfo.xml member of an archive (the top-level one first)."""
+    found = [e for e in contents.extras if PurePosixPath(e).name.lower() == "comicinfo.xml"]
+    found.sort(key=lambda e: (len(PurePosixPath(e).parts), e))
+    return found[0] if found else None
 
 
 def _unique(name: str, used: set[str]) -> str:
@@ -352,6 +424,48 @@ def _unique(name: str, used: set[str]) -> str:
             used.add(candidate.lower())
             return candidate
         n += 1
+
+
+def _verify_cbz(path: Path, pages, extras, info_name, options, new_info, page_count) -> None:
+    """Read the new archive back and compare it with what was meant to be
+    written. Raises ArchiveError at the first problem."""
+    def fail(what: str):
+        raise ArchiveError(f"Verification of the new archive failed: {what}")
+
+    expected = [n for n, _, _ in pages] + [n for n, _ in extras]
+    if info_name:
+        expected.append(info_name)
+    with zipfile.ZipFile(path) as zf:
+        bad = zf.testzip()
+        if bad:
+            fail(f"damaged data in {bad}")
+        names = zf.namelist()
+        if names != expected:
+            fail(f"it holds {len(names)} entries, expected {len(expected)}")
+        for name, src, converted in pages:
+            data = zf.read(name)
+            if converted:
+                problem = imaging.check_converted(src, data, options)
+                if problem:
+                    fail(f"page {name}: {problem}")
+            elif data != src.read_bytes():
+                fail(f"page {name} is not identical to the source image")
+        for name, src in extras:
+            if zf.read(name) != src.read_bytes():
+                fail(f"{name} is not identical to the source file")
+        if info_name:
+            raw = zf.read(info_name)
+            values = comicinfo.read_values(raw)
+            if values is None:
+                # An unreadable original is copied unchanged; new values must be readable.
+                if new_info is not None:
+                    fail("ComicInfo.xml is not valid")
+            else:
+                count = comicinfo.parse(raw).findtext("PageCount")
+                if count != str(page_count):
+                    fail(f"ComicInfo.xml PageCount is {count}, expected {page_count}")
+                if new_info is not None and values != new_info:
+                    fail("ComicInfo.xml does not hold the values that were entered")
 
 
 @dataclass
@@ -372,12 +486,17 @@ def write_cbz(
     rename: bool,
     mode: str,
     progress=None,
+    new_info: dict | None = None,
 ) -> SaveResult:
     """Write an edited copy of `contents` as a cbz.
 
     mode = "replace": the result replaces the source (a non-cbz source is
     deleted once the new .cbz is safely written). mode = "copy": the result is
     written next to the source as "<name> (edited).cbz".
+
+    new_info = None leaves ComicInfo.xml as it is (PageCount is still fixed). A
+    dict of validated ComicInfo fields replaces the editable fields, and
+    creates the file if the archive has none.
     """
     keep = [i for i in range(len(contents.pages)) if i not in remove]
     if not keep:
@@ -400,6 +519,9 @@ def write_cbz(
     width = max(3, len(str(len(keep))))
     used: set[str] = set()
     bytes_before = source.stat().st_size
+    planned: list[tuple[str, Path, bool]] = []   # (member name, source file, was converted)
+    planned_extras: list[tuple[str, Path]] = []
+    info_name = None
     try:
         with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_STORED, allowZip64=True) as zf:
             for n, index in enumerate(keep, start=1):
@@ -419,21 +541,32 @@ def write_cbz(
                 info.compress_type = zipfile.ZIP_STORED
                 info.external_attr = 0o644 << 16
                 zf.writestr(info, data)
+                planned.append((name, src, not options.is_noop()))
                 if progress:
                     progress(n, len(keep))
+            member = comicinfo_member(contents)
+            existing = (contents.root / member).read_bytes() if member else None
             for extra in contents.extras:
-                data = (contents.root / extra).read_bytes()
                 if PurePosixPath(extra).name.lower() == "comicinfo.xml":
-                    data = _update_comicinfo(data, len(keep))
-                info = zipfile.ZipInfo(_unique(extra, used), date_time=time.localtime()[:6])
-                info.compress_type = zipfile.ZIP_DEFLATED
-                info.external_attr = 0o644 << 16
-                zf.writestr(info, data)
-        # Sanity check before touching the original.
-        with zipfile.ZipFile(tmp) as zf:
-            bad = zf.testzip()
-            if bad:
-                raise ArchiveError(f"Verification of the new archive failed at {bad}")
+                    continue  # written below
+                data = (contents.root / extra).read_bytes()
+                extra_name = _unique(extra, used)
+                info_ = zipfile.ZipInfo(extra_name, date_time=time.localtime()[:6])
+                info_.compress_type = zipfile.ZIP_DEFLATED
+                info_.external_attr = 0o644 << 16
+                zf.writestr(info_, data)
+                planned_extras.append((extra_name, contents.root / extra))
+            if existing is not None or new_info is not None:
+                data = comicinfo.build(existing, new_info, len(keep),
+                                       keep_pages=len(keep) == len(contents.pages))
+                name = _unique(member if member and new_info is None else "ComicInfo.xml", used)
+                zi = zipfile.ZipInfo(name, date_time=time.localtime()[:6])
+                zi.compress_type = zipfile.ZIP_DEFLATED
+                zi.external_attr = 0o644 << 16
+                zf.writestr(zi, data)
+                info_name = name
+        # Check the new archive before it replaces anything.
+        _verify_cbz(tmp, planned, planned_extras, info_name, options, new_info, len(keep))
         try:
             shutil.copymode(source, tmp)
             st = source.stat()

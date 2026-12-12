@@ -13,12 +13,13 @@ COPY app ./app
 
 ENV COMICS_DIR=/comics \
     CACHE_DIR=/cache \
+    DATA_DIR=/data \
     CACHE_MAX_ENTRIES=20 \
     PYTHONUNBUFFERED=1
 
-# Cache must be writable by whatever user the container runs as (see `user:`
+# Cache and data must be writable by whatever user the container runs as (see `user:`
 # in docker-compose.yml).
-RUN mkdir -p /comics /cache && chmod 1777 /cache
+RUN mkdir -p /comics /cache /data && chmod 1777 /cache /data
 
 EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz')"

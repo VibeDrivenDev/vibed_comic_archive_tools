@@ -150,3 +150,40 @@ input[type=number], input[type=search], select {
   .sidebar { max-height: 30vh; border-right: none; border-bottom: 1px solid var(--border); }
   .panel { border-left: none; border-top: 1px solid var(--border); }
 }
+
+/* Comic info editor */
+.info-dialog {
+  background: var(--panel); color: var(--text); border: 1px solid var(--border);
+  border-radius: var(--radius); padding: 16px 18px; width: min(860px, 94vw); max-height: 92vh;
+}
+.info-dialog::backdrop { background: rgba(0, 0, 0, .6); }
+.info-dialog h2 { margin: 0 0 8px; font-size: 16px; }
+.info-dialog label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
+.info-dialog fieldset.lookup {
+  display: flex; flex-direction: column; gap: 8px; border: 1px solid var(--border);
+  border-radius: 6px; padding: 10px 12px; margin: 0 0 12px;
+}
+.info-dialog .row { display: flex; gap: 10px; align-items: center; }
+.info-fields { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 10px 12px; }
+.info-fields .wide { grid-column: 1 / -1; }
+.info-fields textarea {
+  background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px;
+  width: 100%; font: inherit; resize: vertical; min-height: 90px; color: inherit;
+}
+.info-fields .changed input, .info-fields .changed textarea, .info-fields .changed select {
+  border-color: var(--ok);
+}
+.info-dialog form { display: flex; flex-direction: column; max-height: calc(92vh - 32px); overflow-y: auto; gap: 4px; }
+.dialog-buttons { display: flex; gap: 8px; align-items: center; margin-top: 12px; }
+.dialog-buttons .spacer { flex: 1; }
+#fetch-notes { margin: 0; padding-left: 18px; }
+#info-discard { margin-top: 4px; }
+
+/* Ad memory */
+#ads-msg { margin: 0 0 8px; }
+.ads-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px;
+  max-height: 60vh; overflow-y: auto; }
+.ads-item { background: var(--panel-2); border: 1px solid var(--border); border-radius: 6px; padding: 8px;
+  display: flex; flex-direction: column; gap: 6px; align-items: center; font-size: 13px; }
+.ads-item img { max-width: 100%; max-height: 130px; object-fit: contain; }
+.ads-item .noimg { height: 90px; display: flex; align-items: center; color: var(--muted); }

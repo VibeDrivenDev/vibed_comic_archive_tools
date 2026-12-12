@@ -7,6 +7,7 @@ const state = {
   listing: null,
   comic: null,          // response of /api/comic
   removed: new Set(),
+  comicinfo: null,      // pending ComicInfo edits (object) or null = leave as is
   lastClicked: null,
   viewerIndex: null,
   thumbSize: 240,
@@ -100,8 +101,8 @@ function renderListing() {
 // ---------------------------------------------------------------- comic view
 async function openComic(path) {
   if (state.busy) return;
-  if (state.removed.size && state.comic && state.comic.file !== path &&
-      !confirm("Discard the current page selection?")) return;
+  if ((state.removed.size || state.comicinfo) && state.comic && state.comic.file !== path &&
+      !confirm("Discard the current page selection and comic info edits?")) return;
   $("#loading").hidden = false;
   $("#save-msg").textContent = "";
   $("#save-msg").className = "msg";
@@ -110,6 +111,8 @@ async function openComic(path) {
     const data = await (await api(`/api/comic?${q({ file: path })}`)).json();
     state.comic = data;
     state.removed = new Set();
+    state.comicinfo = null;
+    adsMessage("");
     state.lastClicked = null;
     $("#current-file").textContent =
       `${data.name} · ${data.pages.length} pages · ${fmtBytes(data.size)} · ${data.kind.toUpperCase()}`;
@@ -127,7 +130,7 @@ async function openComic(path) {
 }
 
 function thumbUrl(i) {
-  return `/api/thumb?${q({ file: state.comic.file, page: i, size: state.thumbSize })}`;
+  return `/api/thumb?${q({ file: state.comic.file, page: i, size: state.thumbSize, v: state.comic.version })}`;
 }
 
 function renderGrid() {
@@ -201,6 +204,64 @@ document.querySelectorAll("#toolbar [data-action]").forEach((btn) =>
     refreshCards();
   }));
 
+// ---------------------------------------------------------------- ad memory
+function adsMessage(text, cls = "") {
+  const m = $("#ads-msg");
+  m.hidden = !text;
+  m.className = `msg ${cls}`;
+  m.textContent = text;
+}
+
+$("#ads-select").addEventListener("click", async () => {
+  const c = state.comic;
+  adsMessage("Looking for known ads…");
+  $("#ads-select").disabled = true;
+  try {
+    const res = await (await api(`/api/ads/match?${q({ file: c.file })}`)).json();
+    const fresh = res.selected.filter((i) => !state.removed.has(i));
+    res.selected.forEach((i) => state.removed.add(i));
+    refreshCards();
+    if (res.selected.length) {
+      adsMessage(`Selected ${fresh.length} page(s) that look like pages you removed before` +
+        (res.selected.length > fresh.length ? ` (${res.selected.length - fresh.length} were already selected)` : "") +
+        ". Check them before you save.", "ok");
+      const first = $(`#grid .card[data-index="${res.selected[0]}"]`);
+      if (first) first.scrollIntoView({ block: "center" });
+    } else {
+      adsMessage("No page looks like a page you removed before. The app learns from the pages you remove and save.");
+    }
+  } catch (e) {
+    adsMessage(`Auto select failed: ${e.message}`, "err");
+  } finally {
+    $("#ads-select").disabled = state.busy;
+  }
+});
+
+async function showAdMemory() {
+  const data = await (await api("/api/ads")).json();
+  const warn = data.memory_kept === false
+    ? ` WARNING: ${data.data_dir} is not a mounted volume, so this memory is deleted when the container is ` +
+      `recreated or redeployed. Mount a volume at ${data.data_dir} (see the README).` : "";
+  $("#ads-intro").textContent = warn +
+    `${data.clusters.length} remembered page(s). Every page you remove and save is remembered, and "Auto select ads" ` +
+    `selects pages that look like them. "Forget" deletes an entry, for example a page that is not really an ad.`;
+  const items = data.clusters.map((c) => el("div", { class: "ads-item" },
+    c.has_thumb ? el("img", { src: `/api/ads/${c.id}/thumb`, alt: "Learned page" })
+      : el("div", { class: "noimg" }, "no preview"),
+    el("span", {}, `removed from ${c.files} file${c.files === 1 ? "" : "s"}`),
+    el("button", { type: "button", onclick: async () => {
+      if (!confirm("Forget this page?")) return;
+      try { await api(`/api/ads/${c.id}`, { method: "DELETE" }); await showAdMemory(); }
+      catch (e) { alert(e.message); }
+    } }, "Forget")));
+  $("#ads-list").replaceChildren(...(items.length ? items
+    : [el("p", { class: "muted" }, "Nothing learned yet. Remove pages and save; the app remembers them.")]));
+  if (!$("#ads-dialog").open) $("#ads-dialog").showModal();
+}
+$("#ads-manage").addEventListener("click", () =>
+  showAdMemory().catch((e) => alert(`Could not read the ad memory:\n${e.message}`)));
+$("#ads-close").addEventListener("click", () => $("#ads-dialog").close());
+
 $("#thumb-size").addEventListener("input", (ev) => {
   state.thumbSize = state.config.thumb_sizes[Number(ev.target.value)];
   localStorage.setItem("thumbSize", ev.target.value);
@@ -219,7 +280,7 @@ function openViewer(index) {
 function showViewerPage() {
   const i = state.viewerIndex;
   const p = state.comic.pages[i];
-  $("#viewer-img").src = `/api/page?${q({ file: state.comic.file, page: i })}`;
+  $("#viewer-img").src = `/api/page?${q({ file: state.comic.file, page: i, v: state.comic.version })}`;
   $("#viewer-title").textContent =
     `Page ${i + 1} / ${state.comic.pages.length} · ${p.name} · ${p.width ?? "?"}×${p.height ?? "?"} · ${fmtBytes(p.size)}`;
   const removed = state.removed.has(i);
@@ -264,6 +325,9 @@ document.addEventListener("keydown", (ev) => {
 
 // ---------------------------------------------------------------- options
 function convertOptions() {
+  if (!$("#convert-enabled").checked) {
+    return { format: "keep", resize: "none", grayscale: false };
+  }
   return {
     format: $("#format").value,
     quality: Number($("#quality").value),
@@ -276,12 +340,24 @@ function convertOptions() {
   };
 }
 
+function rawConvertOptions() {
+  const on = $("#convert-enabled");
+  const was = on.checked;
+  on.checked = true;
+  const o = convertOptions();
+  on.checked = was;
+  return o;
+}
+
 function isNoopConvert(o) {
   return o.format === "keep" && o.resize === "none" && !o.grayscale;
 }
 
 function updateControls() {
   const resize = $("#resize").value;
+  const convertOn = $("#convert-enabled").checked;
+  $("#convert-options").hidden = !convertOn;
+  $("#convert-off-note").hidden = convertOn;
   $("#percent-row").hidden = resize !== "percent";
   $("#dims-row").hidden = !["width", "height", "fit"].includes(resize);
   $("#width-lbl").hidden = resize === "height";
@@ -301,17 +377,22 @@ function updateControls() {
       : `${total} pages · none marked for removal`;
   }
   $("#preview-btn").disabled = !c || state.busy;
+  $("#info-btn").disabled = !c || state.busy;
+  $("#info-discard").hidden = !state.comicinfo;
+  $("#info-status").textContent = !c ? "Open a comic to edit its ComicInfo.xml."
+    : state.comicinfo ? "Edited. The new ComicInfo.xml is written when you save."
+    : "Unchanged. The existing ComicInfo.xml is kept.";
   $("#save-btn").disabled = !c || state.busy || (c && state.removed.size >= c.pages.length);
   for (const b of document.querySelectorAll("#toolbar button")) b.disabled = state.busy;
 }
 
-["#format", "#resize", "#quality", "#percent", "#width", "#height", "#upscale", "#grayscale"]
+["#convert-enabled", "#format", "#resize", "#quality", "#percent", "#width", "#height", "#upscale", "#grayscale"]
   .forEach((s) => $(s).addEventListener("input", () => { updateControls(); saveSettings(); }));
 document.querySelectorAll("input[name=mode], #rename")
   .forEach((n) => n.addEventListener("change", () => { updateControls(); saveSettings(); }));
 
 function saveSettings() {
-  const s = { ...convertOptions(), rename: $("#rename").checked,
+  const s = { ...rawConvertOptions(), enabled: $("#convert-enabled").checked, rename: $("#rename").checked,
     mode: document.querySelector("input[name=mode]:checked").value };
   localStorage.setItem("settings", JSON.stringify(s));
 }
@@ -325,6 +406,7 @@ function loadSettings() {
   set("#width", s.width); set("#height", s.height);
   if (s.upscale !== undefined) $("#upscale").checked = s.upscale;
   if (s.grayscale !== undefined) $("#grayscale").checked = s.grayscale;
+  $("#convert-enabled").checked = s.enabled === true;
   if (s.rename !== undefined) $("#rename").checked = s.rename;
   if (s.mode) { const r = document.querySelector(`input[name=mode][value=${s.mode}]`); if (r) r.checked = true; }
 }
@@ -367,7 +449,8 @@ $("#save-btn").addEventListener("click", async () => {
   const opts = convertOptions();
   const msg = $("#save-msg");
   if (mode === "replace") {
-    const lossy = !isNoopConvert(opts) ? "\nImages will be re-encoded; this cannot be undone." : "";
+    const infoNote = state.comicinfo ? "\nComic info will be replaced." : "";
+    const lossy = infoNote + (!isNoopConvert(opts) ? "\nImages will be re-encoded; this cannot be undone." : "");
     const ext = c.file.toLowerCase().endsWith(".cbz") ? "" :
       `\nThe original ${c.name} will be deleted and replaced by a .cbz.`;
     if (!confirm(`Replace ${c.name}?\n${state.removed.size} page(s) will be removed.${lossy}${ext}`)) return;
@@ -382,7 +465,7 @@ $("#save-btn").addEventListener("click", async () => {
     let job = await (await api("/api/save", {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ file: c.file, remove: [...state.removed], convert: opts,
-        rename: $("#rename").checked, mode }),
+        rename: $("#rename").checked, mode, comicinfo: state.comicinfo }),
     })).json();
     while (job.state === "running") {
       await new Promise((r) => setTimeout(r, 400));
@@ -413,6 +496,120 @@ $("#save-btn").addEventListener("click", async () => {
   }
 });
 
+// ---------------------------------------------------------------- comic info
+const infoInputs = {};   // field name -> input element
+
+function buildInfoForm() {
+  const box = $("#info-fields");
+  box.replaceChildren();
+  for (const f of state.config.comicinfo_fields) {
+    let input;
+    if (f.kind === "enum") {
+      input = el("select", {}, el("option", { value: "" }, "—"),
+        ...f.options.map((o) => el("option", { value: o }, o)));
+    } else if (f.kind === "text") {
+      input = el("textarea", { rows: 4 });
+    } else {
+      input = el("input", { type: f.kind === "int" ? "number" : "text" });
+    }
+    input.addEventListener("input", () => input.parentElement.classList.remove("changed"));
+    infoInputs[f.name] = input;
+    box.append(el("label", { class: f.kind === "text" ? "wide" : "" }, f.name, input));
+  }
+}
+
+function setInfoForm(values, markChanged = false) {
+  for (const [name, input] of Object.entries(infoInputs)) {
+    if (!(name in values)) continue;
+    const changed = markChanged && input.value !== String(values[name]);
+    input.value = values[name];
+    input.parentElement.classList.toggle("changed", changed);
+  }
+}
+
+function readInfoForm() {
+  const out = {};
+  for (const [name, input] of Object.entries(infoInputs)) {
+    const v = input.value.trim();
+    if (v) out[name] = v;
+  }
+  return out;
+}
+
+$("#info-btn").addEventListener("click", async () => {
+  const c = state.comic;
+  $("#info-title").textContent = `Comic info — ${c.name}`;
+  $("#fetch-msg").textContent = "";
+  $("#fetch-notes").replaceChildren();
+  $("#info-problem").hidden = true;
+  for (const input of Object.values(infoInputs)) { input.value = ""; input.parentElement.classList.remove("changed"); }
+  try {
+    const data = await (await api(`/api/comicinfo?${q({ file: c.file })}`)).json();
+    if (data.problem) { $("#info-problem").textContent = data.problem; $("#info-problem").hidden = false; }
+    let values = state.comicinfo || data.values;
+    if (!state.comicinfo && !data.exists) {
+      values = { ...values, ...Object.fromEntries(Object.entries(data.guess).filter(([, v]) => v)) };
+    }
+    setInfoForm(values);
+    $("#info-dialog").showModal();
+  } catch (e) {
+    alert(`Could not read comic info:\n${e.message}`);
+  }
+});
+
+$("#info-fetch").addEventListener("click", async () => {
+  const msg = $("#fetch-msg");
+  const form = readInfoForm();
+  msg.className = "msg";
+  msg.textContent = "Fetching…";
+  $("#fetch-notes").replaceChildren();
+  $("#info-fetch").disabled = true;
+  try {
+    const res = await (await api("/api/comicinfo/fetch", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        file: state.comic.file, series: form.Series || "", number: form.Number || "",
+        url: $("#src-url").value,
+      }),
+    })).json();
+    // Only empty fields are filled. Publisher is the one exception: it is always DC Comics.
+    const fill = {};
+    const kept = [];
+    for (const [name, value] of Object.entries(res.values)) {
+      if (!infoInputs[name]) continue;
+      if (!infoInputs[name].value.trim() || name === "Publisher") fill[name] = value;
+      else if (infoInputs[name].value.trim() !== value) kept.push(name);
+    }
+    const filled = Object.entries(fill).filter(([n, v]) => infoInputs[n].value !== v).length;
+    setInfoForm(fill, true);
+    msg.className = "msg ok";
+    msg.textContent = `Filled ${filled} fields (green border).` +
+      (kept.length ? ` Kept your values for: ${kept.join(", ")}.` : "");
+    $("#fetch-notes").replaceChildren(...res.notes.map((n) => el("li", {}, n)));
+  } catch (e) {
+    msg.className = "msg err";
+    msg.textContent = e.message;
+  } finally {
+    $("#info-fetch").disabled = false;
+  }
+});
+
+$("#info-form").addEventListener("submit", (ev) => ev.preventDefault());
+$("#info-clear").addEventListener("click", () => {
+  for (const input of Object.values(infoInputs)) input.value = "";
+});
+$("#info-cancel").addEventListener("click", () => $("#info-dialog").close());
+$("#info-apply").addEventListener("click", () => {
+  const values = readInfoForm();
+  const bad = Object.entries(values).find(([n, v]) =>
+    ["Count", "Volume", "AlternateCount", "Year", "Month", "Day"].includes(n) && !/^-?\d+$/.test(v));
+  if (bad) { alert(`${bad[0]} must be a whole number`); return; }
+  state.comicinfo = values;
+  $("#info-dialog").close();
+  updateControls();
+});
+$("#info-discard").addEventListener("click", () => { state.comicinfo = null; updateControls(); });
+
 // ---------------------------------------------------------------- init
 (async function init() {
   state.config = await (await api("/api/config")).json();
@@ -422,6 +619,11 @@ $("#save-btn").addEventListener("click", async () => {
   $("#thumb-size").max = state.config.thumb_sizes.length - 1;
   $("#thumb-size").value = sizeIdx;
   state.thumbSize = state.config.thumb_sizes[sizeIdx] || 240;
+  if (state.config.memory_kept === false) {
+    $("#ads-manage").textContent = "Ad memory ⚠";
+    $("#ads-manage").title = "Warning: the memory is not stored on a volume and is lost when the container is recreated";
+  }
+  buildInfoForm();
   loadSettings();
   updateControls();
   await browse(decodeURIComponent(location.hash.slice(1)));

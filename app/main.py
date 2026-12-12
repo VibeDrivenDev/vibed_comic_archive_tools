@@ -6,6 +6,7 @@ from __future__ import annotations
 import io
 import logging
 import os
+import re
 import threading
 import time
 import uuid
@@ -16,18 +17,38 @@ from flask import Flask, abort, jsonify, request, send_file, send_from_directory
 from PIL import Image
 from werkzeug.exceptions import HTTPException
 
-from . import imaging
-from .archive import COMIC_EXTENSIONS, ArchiveError, ComicCache, write_cbz
+from . import ads, comicinfo, imaging, sources
+from .archive import (COMIC_EXTENSIONS, ArchiveError, ComicCache, comicinfo_member,
+                      write_cbz)
 
 log = logging.getLogger("comic-tools")
 
 COMICS_DIR = Path(os.environ.get("COMICS_DIR", "/comics")).resolve()
 CACHE_DIR = Path(os.environ.get("CACHE_DIR", "/cache"))
 CACHE_MAX_ENTRIES = int(os.environ.get("CACHE_MAX_ENTRIES", "20"))
+# The memory of removed pages lives here. Use a volume that is kept (not the cache).
+DATA_DIR = Path(os.environ.get("DATA_DIR") or CACHE_DIR)
 THUMB_SIZES = (160, 240, 320, 480)
 
 app = Flask(__name__, static_folder=None)
 cache = ComicCache(CACHE_DIR, CACHE_MAX_ENTRIES)
+ad_memory = ads.AdMemory(DATA_DIR / "ad-memory.sqlite")
+
+
+def _memory_is_kept() -> bool | None:
+    """False when the app was told to keep its data in DATA_DIR (the Docker
+    image does this) but that folder is not a volume: the memory would then be
+    lost whenever the container is recreated. None when this is not known."""
+    if not os.environ.get("DATA_DIR"):
+        return None
+    return ads.is_mount_point(DATA_DIR)
+
+
+MEMORY_KEPT = _memory_is_kept()
+if MEMORY_KEPT is False:
+    log.warning("%s is not a mounted volume. The ad memory is lost when the container is "
+                "recreated. Mount a volume at %s (for example -v comic-data:%s).",
+                DATA_DIR, DATA_DIR, DATA_DIR)
 
 _jobs: dict[str, dict] = {}
 _jobs_lock = threading.Lock()
@@ -114,6 +135,8 @@ def config():
         formats=list(imaging.FORMATS),
         thumb_sizes=THUMB_SIZES,
         extensions=sorted(COMIC_EXTENSIONS),
+        comicinfo_fields=comicinfo.field_specs(),
+        memory_kept=MEMORY_KEPT,
     )
 
 
@@ -161,6 +184,7 @@ def comic():
         name=path.name,
         size=st.st_size,
         kind=contents.kind,
+        version=contents.key,   # changes whenever the file changes; used in image URLs
         pages=[
             {"index": i, "name": p.name, "size": p.size,
              "width": p.width, "height": p.height}
@@ -168,6 +192,104 @@ def comic():
         ],
         extras=contents.extras,
     )
+
+
+def _guess_series_number(name: str) -> tuple[str, str]:
+    """'Batman 015.cbz' -> ('Batman', '15')"""
+    stem = Path(name).stem
+    m = re.search(r"(\d+)\D*$", stem)
+    if not m:
+        return stem.strip(), ""
+    series = re.sub(r"[\s_\-#]+$", "", stem[:m.start()]).strip()
+    return series, str(int(m.group(1)))
+
+
+@app.get("/api/comicinfo")
+def get_comicinfo():
+    path = comic_file(request.args.get("file"))
+    contents = cache.open(path)
+    member = comicinfo_member(contents)
+    values, problem = {}, None
+    if member:
+        parsed = comicinfo.read_values((contents.root / member).read_bytes())
+        if parsed is None:
+            problem = f"{member} is not valid ComicInfo XML; saving new info replaces it"
+        else:
+            values = parsed
+    series, number = _guess_series_number(path.name)
+    return jsonify(exists=bool(member), problem=problem, values=values,
+                   page_count=len(contents.pages),
+                   guess={"Series": series, "Number": number})
+
+
+@app.post("/api/comicinfo/fetch")
+def fetch_comicinfo():
+    """Look up metadata on the web. Nothing is saved; the UI shows the result
+    for review."""
+    body = request.get_json(silent=True) or {}
+    comic_file(body.get("file"))  # the request must be about a real comic
+
+    def text(key):
+        return str(body.get(key) or "").strip()
+
+    try:
+        values, notes = sources.fetch_comicinfo(
+            text("series"), text("number"), text("url"))
+    except sources.FetchError as exc:
+        return jsonify(error=str(exc)), 502
+    return jsonify(values=values, notes=notes)
+
+
+# --------------------------------------------------------------------------
+# Ad memory
+# --------------------------------------------------------------------------
+
+@app.get("/api/ads/match")
+def ads_match():
+    """Which pages of a comic look like pages that were removed before."""
+    path = comic_file(request.args.get("file"))
+    contents = cache.open(path)
+    results = ad_memory.match(cache.fingerprints(contents))
+    pages = [{"page": i, **m} for i, m in enumerate(results) if m]
+    return jsonify(selected=[p["page"] for p in pages], pages=pages)
+
+
+@app.get("/api/ads")
+def ads_list():
+    return jsonify(clusters=ad_memory.clusters(), memory_kept=MEMORY_KEPT,
+                   data_dir=str(DATA_DIR))
+
+
+@app.get("/api/ads/<int:cluster_id>/thumb")
+def ads_thumb(cluster_id):
+    data = ad_memory.thumb(cluster_id)
+    if data is None:
+        abort(404, "No preview")
+    resp = send_file(io.BytesIO(data), mimetype="image/jpeg")
+    resp.headers["Cache-Control"] = "private, max-age=3600"
+    return resp
+
+
+@app.delete("/api/ads/<int:cluster_id>")
+def ads_forget(cluster_id):
+    if not ad_memory.forget(cluster_id):
+        abort(404, "Unknown entry")
+    return jsonify(ok=True)
+
+
+def learn_removed(contents, path: Path, remove: set[int]) -> None:
+    """Remember the removed pages. A problem here never fails the save."""
+    try:
+        fps = cache.fingerprints(contents)
+        pages = []
+        for i in sorted(remove):
+            if fps[i] is not None:
+                thumb = imaging.make_thumbnail(contents.page_path(i), 96)
+                pages.append((fps[i], thumb))
+        if pages:
+            ad_memory.learn(relpath(path), pages)
+    except Exception:
+        log.exception("Could not remember removed pages of %s", path)
 
 
 @app.get("/api/thumb")
@@ -243,14 +365,19 @@ def save():
     except (TypeError, ValueError):
         abort(400, "remove must be a list of page indices")
 
+    new_info = None
+    if body.get("comicinfo") is not None:
+        new_info = comicinfo.clean_values(body["comicinfo"])
+
     contents = cache.open(path)
     if any(i < 0 or i >= len(contents.pages) for i in remove):
         abort(400, "Page index out of range")
     if len(remove) >= len(contents.pages):
         abort(400, "Cannot remove every page")
     if (not remove and options.is_noop() and not rename
+            and new_info is None
             and mode == "replace" and path.suffix.lower() == ".cbz"):
-        abort(400, "Nothing to do: no pages removed and no conversion selected")
+        abort(400, "Nothing to do: no pages removed, no conversion and no comic info change")
 
     job_id = uuid.uuid4().hex
     job = {"id": job_id, "state": "running", "done": 0,
@@ -272,7 +399,9 @@ def save():
             job.update(state="error", error="This file is already being saved")
             return
         try:
-            result = write_cbz(contents, path, remove, options, rename, mode, progress)
+            result = write_cbz(contents, path, remove, options, rename, mode, progress, new_info)
+            if remove:
+                learn_removed(contents, path, remove)
             if result.output == path or result.removed_original:
                 cache.forget(contents.key)
             job["result"] = {
@@ -307,5 +436,5 @@ def job_status(job_id):
 
 @app.get("/healthz")
 def healthz():
-    return {"ok": True, "comics_dir": str(COMICS_DIR),
+    return {"ok": True, "comics_dir": str(COMICS_DIR), "memory_kept": MEMORY_KEPT,
             "writable": os.access(COMICS_DIR, os.W_OK)}
